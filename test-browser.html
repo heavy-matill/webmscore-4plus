@@ -1,0 +1,616 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Qt-free score inspector test</title>
+<pre id="result">Running...</pre>
+<div id="preview"></div>
+<script type="module">
+    import { createScoreInspector } from './build/wasm-no-qt/score-inspector.mjs';
+    import { createWorkerScoreInspector } from './build/wasm-no-qt/score-worker.mjs';
+    import WebMscore, { rasterizePng } from './build/wasm-no-qt/webmscore.mjs';
+    import WebMscoreWorker from './build/wasm-no-qt/webmscore-worker-client.mjs';
+    import { PDFDocument, PDFName } from './build/wasm-no-qt/pdf-lib.mjs';
+    import { createMD4 } from './build/wasm-no-qt/resource-hash.mjs';
+    import { imagePng, imageScore as makeImageScore } from './test-image-fixture.mjs';
+
+    const result = document.getElementById('result');
+    try {
+        const inspector = await createScoreInspector();
+        const cases = [
+            ['MuseScore/src/engraving/tests/chordsymbol_data/add-to-fret.mscz', [460, 1, 1, 1]],
+            ['MuseScore/src/engraving/tests/timesig_data/endOfMeasureMMRChange.mscz', [470, 2, 3, 1]],
+            ['MuseScore/demos/Amazing_grace.mscz', [206, 4, 17, 2]],
+            ['MuseScore/demos/All_Dudes.mscz', [206, 2, 37, 2]],
+        ];
+        let first;
+        let currentFormat;
+        for (const [path, expected] of cases) {
+            const response = await fetch(path);
+            if (!response.ok) throw new Error(`Failed to fetch ${path}: ${response.status}`);
+            const bytes = new Uint8Array(await response.arrayBuffer());
+            if (!first) first = bytes;
+            if (expected[0] === 470) currentFormat = bytes;
+            const actual = inspector.inspect(bytes);
+            if (JSON.stringify([actual.version, actual.staves, actual.measures, actual.pages]) !== JSON.stringify(expected)) {
+                throw new Error(`Unexpected result for ${path}: ${JSON.stringify(actual)}`);
+            }
+            if (expected[0] === 470 && (actual.tags.workTitle !== 'Untitled score'
+                || actual.tags.composer !== 'Composer / arranger')) throw new Error('Unexpected score metadata');
+        }
+        const fixtureResponse = await fetch('MuseScore/src/engraving/tests/timesig_data/endOfMeasureTie.mscx');
+        if (!fixtureResponse.ok) throw new Error('Failed to fetch image fixture');
+        const imageId = (await createMD4()).init().update(imagePng).digest();
+        const imageFixture = makeImageScore(inspector, new Uint8Array(await fixtureResponse.arrayBuffer()),
+            `${imageId}.png`, imagePng);
+        const imageScore = await WebMscore.load('mscz', imageFixture);
+        try {
+            let imagePage = -1;
+            let imageSvg;
+            for (let page = 0; page < await imageScore.npages(); page++) {
+                const svg = await imageScore.saveSvg(page);
+                if (svg.includes('data:image/png;base64,')) {
+                    imagePage = page;
+                    imageSvg = svg;
+                    break;
+                }
+            }
+            if (imagePage < 0) throw new Error('Embedded PNG was not found on any page');
+            const pixels = async png => {
+                const bitmap = await createImageBitmap(new Blob([png], { type: 'image/png' }));
+                const canvas = document.createElement('canvas');
+                canvas.width = bitmap.width;
+                canvas.height = bitmap.height;
+                const context = canvas.getContext('2d');
+                context.drawImage(bitmap, 0, 0);
+                bitmap.close();
+                return context.getImageData(0, 0, canvas.width, canvas.height).data;
+            };
+            const withImage = await pixels(await imageScore.savePng(imagePage));
+            const withoutImage = await pixels(await rasterizePng(imageSvg.replace(/<image\b[^>]*\/>/g, ''), false));
+            if (withImage.length !== withoutImage.length) throw new Error('Image render dimensions differ');
+            let changed = 0;
+            for (let i = 0; i < withImage.length; i += 4) {
+                if (withImage[i] !== withoutImage[i] || withImage[i + 1] !== withoutImage[i + 1]
+                    || withImage[i + 2] !== withoutImage[i + 2] || withImage[i + 3] !== withoutImage[i + 3]) changed++;
+            }
+            if (changed <= 100) throw new Error('Embedded PNG did not affect the rendered pixels');
+            const imageWorker = await WebMscoreWorker.load('mscz', imageFixture);
+            try {
+                if (!(await imageWorker.saveSvg(imagePage)).includes('data:image/png;base64,')) {
+                    throw new Error('Worker SVG omitted the embedded PNG');
+                }
+                const workerPixels = await pixels(await imageWorker.savePng(imagePage));
+                if (workerPixels.length !== withoutImage.length) throw new Error('Worker image render dimensions differ');
+                changed = 0;
+                for (let i = 0; i < workerPixels.length; i += 4) {
+                    if (workerPixels[i] !== withoutImage[i] || workerPixels[i + 1] !== withoutImage[i + 1]
+                        || workerPixels[i + 2] !== withoutImage[i + 2]
+                        || workerPixels[i + 3] !== withoutImage[i + 3]) changed++;
+                }
+                if (changed <= 100) throw new Error('Worker PNG omitted the embedded image');
+            } finally {
+                await imageWorker.destroy(false);
+            }
+        } finally {
+            imageScore.destroy();
+        }
+        let rejected = false;
+        try {
+            inspector.inspect(new TextEncoder().encode('not a zip'));
+        } catch (error) {
+            rejected = /failed to (load score|open mscz)/.test(error.message);
+        }
+        if (!rejected) throw new Error('Invalid score was not rejected');
+        const musicXml = inspector.exportMusicXml(currentFormat);
+        const imported = inspector.inspectMusicXml(new TextEncoder().encode(musicXml));
+        if (imported.version !== null || imported.staves !== 2 || imported.measures !== 3
+            || imported.tags.composer !== 'Composer / arranger') throw new Error('MusicXML import returned unexpected data');
+        const xml = new DOMParser().parseFromString(musicXml, 'application/xml');
+        if (xml.querySelector('parsererror') || xml.documentElement.tagName !== 'score-partwise'
+            || xml.querySelectorAll('part measure').length < 3
+            || xml.querySelectorAll('note pitch').length !== 3
+            || xml.querySelector('creator[type="composer"]')?.textContent !== 'Composer / arranger') {
+            throw new Error('MusicXML export did not preserve the expected score content');
+        }
+        for (const pitch of xml.querySelectorAll('note pitch')) {
+            if (pitch.querySelector('step')?.textContent !== 'G' || pitch.querySelector('octave')?.textContent !== '4') {
+                throw new Error('MusicXML export returned unexpected note pitches');
+            }
+        }
+        const xmlBytes = new TextEncoder().encode(musicXml);
+        const guitarResponse = await fetch('MuseScore/src/importexport/guitarpro/tests/data/tempo.gp');
+        if (!guitarResponse.ok) throw new Error('Failed to fetch Guitar Pro fixture');
+        const guitarBytes = new Uint8Array(await guitarResponse.arrayBuffer());
+        const guitar = await WebMscore.load('gp', guitarBytes);
+        try {
+            if ((await guitar.metadata()).measures !== 3 || !(await guitar.saveXml()).includes('<pitch>')) {
+                throw new Error('Guitar Pro import returned unexpected score content');
+            }
+        } finally {
+            guitar.destroy();
+        }
+        const midiBytes = new Uint8Array([
+            0x4d, 0x54, 0x68, 0x64, 0, 0, 0, 6, 0, 0, 0, 1, 1, 0xe0,
+            0x4d, 0x54, 0x72, 0x6b, 0, 0, 0, 13,
+            0, 0x90, 60, 90, 0x83, 0x60, 0x80, 60, 0, 0, 0xff, 0x2f, 0,
+        ]);
+        const midiScore = await WebMscore.load('midi', midiBytes);
+        try {
+            if ((await midiScore.metadata()).measures !== 1 || !(await midiScore.saveXml()).includes('<step>C</step>')
+                || !(await midiScore.saveSvg()).startsWith('<svg ')) {
+                throw new Error('MIDI import returned unexpected score content');
+            }
+        } finally {
+            midiScore.destroy();
+        }
+        const drumBytes = new Uint8Array([
+            0x4d, 0x54, 0x68, 0x64, 0, 0, 0, 6, 0, 0, 0, 1, 1, 0xe0,
+            0x4d, 0x54, 0x72, 0x6b, 0, 0, 0, 19,
+            0, 0x99, 36, 90, 0, 46, 80, 0x83, 0x60, 0x89, 36, 0, 0, 46, 0, 0, 0xff, 0x2f, 0,
+        ]);
+        const drumScore = await WebMscoreWorker.load('midi', drumBytes);
+        try {
+            const drumXml = await drumScore.saveXml();
+            if ((await drumScore.metadata()).parts[0].hasDrumStaff !== 'true'
+                || !drumXml.includes('<midi-unpitched>37</midi-unpitched>')
+                || !drumXml.includes('<notehead>circle-x</notehead>')
+                || !(await drumScore.saveSvg()).startsWith('<svg ')) {
+                throw new Error('Worker percussion import returned unexpected score content');
+            }
+            const midi = await drumScore.saveMidi();
+            if (![36, 46].every(pitch => midi.some((byte, i) => byte === 0x99 && midi[i + 1] === pitch && midi[i + 2] > 0))) {
+                throw new Error('Worker percussion MIDI lost the drum note');
+            }
+        } finally {
+            await drumScore.destroy(false);
+        }
+        const karaokeBytes = new Uint8Array([
+            0x4d, 0x54, 0x68, 0x64, 0, 0, 0, 6, 0, 0, 0, 1, 1, 0xe0,
+            0x4d, 0x54, 0x72, 0x6b, 0, 0, 0, 21,
+            0, 0xff, 1, 4, 83, 105, 110, 103,
+            0, 0x90, 60, 90, 0x83, 0x60, 0x80, 60, 0, 0, 0xff, 0x2f, 0,
+        ]);
+        const karaokeScore = await WebMscore.load('kar', karaokeBytes);
+        try {
+            if (!(await karaokeScore.saveXml()).includes('<text>Sing</text>')) {
+                throw new Error('Karaoke lyric import failed');
+            }
+        } finally {
+            karaokeScore.destroy();
+        }
+        await WebMscoreWorker.ready;
+        if (await WebMscoreWorker.version() !== 470) throw new Error('Unexpected worker version');
+        const workerScore = await WebMscoreWorker.load('midi', midiBytes, [], false);
+        try {
+            const [metadata, title] = await Promise.all([workerScore.metadata(), workerScore.title()]);
+            const workerPng = await workerScore.savePng();
+            if (metadata.measures !== 1 || metadata.pages !== 0 || typeof title !== 'string'
+                || midiBytes.length !== 35
+                || !(await workerScore.saveSvg()).startsWith('<svg ')
+                || new TextDecoder().decode(workerPng.subarray(1, 4)) !== 'PNG'
+                || (await PDFDocument.load(await workerScore.savePdf())).getPageCount() !== 1
+                || new TextDecoder().decode((await workerScore.saveMidi()).subarray(0, 4)) !== 'MThd'
+                || !(await workerScore.saveXml()).includes('<step>C</step>')
+                || new TextDecoder().decode((await workerScore.saveMxl()).subarray(0, 2)) !== 'PK'
+                || new TextDecoder().decode((await workerScore.saveMsc()).subarray(0, 2)) !== 'PK'
+                || !Array.isArray((await workerScore.measurePositions()).elements)
+                || JSON.parse(await workerScore.saveMetadata()).measures !== 1) {
+                throw new Error('WebMscore worker compatibility output was unexpected');
+            }
+            const bitmap = await createImageBitmap(new Blob([workerPng], { type: 'image/png' }));
+            const canvas = document.createElement('canvas');
+            canvas.width = bitmap.width;
+            canvas.height = bitmap.height;
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(bitmap, 0, 0);
+            bitmap.close();
+            const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+            let ink = 0;
+            for (let i = 0; i < pixels.length; i += 4) {
+                if (pixels[i + 3] && pixels[i] < 128 && pixels[i + 1] < 128 && pixels[i + 2] < 128) ink++;
+            }
+            if (ink < 100) throw new Error('WebMscore worker PNG was blank');
+            await workerScore.generateExcerpts();
+            await workerScore.setExcerptId(0);
+            if (await workerScore.getExcerptId() !== 0 || await workerScore.npages() < 1) {
+                throw new Error('WebMscore worker excerpt selection failed');
+            }
+            await workerScore.setExcerptId(-1);
+            let rejected = false;
+            try { await workerScore.saveSvg(-1); } catch (error) { rejected = error instanceof RangeError; }
+            if (!rejected || await workerScore.npages() !== 1) throw new Error('Worker error handling failed');
+            await workerScore.destroy();
+            try { await workerScore.title(); throw new Error('Destroyed worker score remained usable'); }
+            catch (error) {
+                if (!/destroyed/.test(error.message)) throw error;
+            }
+        } finally {
+            await workerScore.destroy(false);
+        }
+        const fastScore = await WebMscore.load('mscz', currentFormat, [], false);
+        try {
+            const metadata = await fastScore.metadata();
+            if (metadata.measures !== 3 || metadata.pages !== 0
+                || new TextDecoder().decode((await fastScore.saveMidi()).subarray(0, 4)) !== 'MThd') {
+                throw new Error('No-layout metadata or MIDI output was unexpected');
+            }
+        } finally {
+            fastScore.destroy();
+        }
+        const mscxResponse = await fetch('MuseScore/src/engraving/tests/timesig_data/endOfMeasureTie.mscx');
+        if (!mscxResponse.ok) throw new Error('Failed to fetch MSCX fixture');
+        const mscxBytes = new Uint8Array(await mscxResponse.arrayBuffer());
+        const mscxScore = await WebMscore.load('mscx', mscxBytes);
+        try {
+            const restored = await mscxScore.saveMsc('mscx');
+            if (restored.length !== mscxBytes.length || !restored.every((value, i) => value === mscxBytes[i])
+                || !(await mscxScore.saveSvg()).startsWith('<svg ')) {
+                throw new Error('MSCX loading or roundtrip failed');
+            }
+        } finally {
+            mscxScore.destroy();
+        }
+        const fontResponse = await fetch('MuseScore/fonts/FreeSerif.ttf');
+        if (!fontResponse.ok) throw new Error('Failed to fetch custom font fixture');
+        const customFont = new Uint8Array(await fontResponse.arrayBuffer());
+        const fallbackBytes = new TextEncoder().encode(new TextDecoder().decode(mscxBytes).replace(
+            '<Measure>', '<VBox><height>10</height><Text><style>title</style><text>AƀB</text></Text></VBox><Measure>'));
+        const fontlessScore = await WebMscore.load('mscx', fallbackBytes);
+        const fontScore = await WebMscore.load('mscx', fallbackBytes, Promise.resolve([customFont]));
+        try {
+            let missingGlyph = false;
+            try { await fontlessScore.saveSvg(); } catch (error) {
+                missingGlyph = /missing font glyph/.test(error.message);
+            }
+            if (!missingGlyph) throw new Error('Font fallback leaked into another score');
+            const fontSvg = await fontScore.saveSvg();
+            if (!/font-family="[^"]+,[^"]+"/.test(fontSvg) || !fontSvg.includes('AƀB')
+                || new TextDecoder().decode((await fontScore.savePng()).subarray(1, 4)) !== 'PNG') {
+                throw new Error('Custom font fallback did not render');
+            }
+        } finally {
+            fontScore.destroy();
+            fontlessScore.destroy();
+        }
+        const fontWorker = await WebMscoreWorker.load('mscx', fallbackBytes, Promise.resolve([customFont]));
+        try {
+            if (!customFont.length || !fallbackBytes.length || !(await fontWorker.saveSvg()).includes('AƀB')
+                || new TextDecoder().decode((await fontWorker.savePng()).subarray(1, 4)) !== 'PNG') {
+                throw new Error('Custom font failed in the WebMscore worker');
+            }
+        } finally {
+            await fontWorker.destroy(false);
+        }
+        const compatibilityScore = await WebMscore.load('musicxml', xmlBytes);
+        try {
+            if (await compatibilityScore.npages() !== 1
+                || await compatibilityScore.title() !== 'Untitled score'
+                || !(await compatibilityScore.saveSvg()).startsWith('<svg ')
+                || !(await compatibilityScore.saveXml()).includes('<score-partwise')
+                || new TextDecoder().decode((await compatibilityScore.savePng()).subarray(1, 4)) !== 'PNG'
+                || new TextDecoder().decode((await compatibilityScore.saveMidi()).subarray(0, 4)) !== 'MThd') {
+                throw new Error('MusicXML compatibility output was unexpected');
+            }
+            const pdf = await PDFDocument.load(await compatibilityScore.savePdf());
+            if (pdf.getPageCount() !== 1 || pdf.getPage(0).getWidth() < 500
+                || !pdf.getPage(0).node.Resources().lookup(PDFName.of('XObject')).keys().length) {
+                throw new Error('PDF output did not contain the expected page and image');
+            }
+            const mxl = await compatibilityScore.saveMxl();
+            const compressedScore = await WebMscore.load('mxl', mxl);
+            try {
+                if (await compressedScore.npages() !== 1 || !(await compressedScore.saveXml()).includes('<score-partwise')) {
+                    throw new Error('Compressed MusicXML roundtrip failed');
+                }
+            } finally {
+                compressedScore.destroy();
+            }
+            await compatibilityScore.setExcerptId(0);
+            if (await compatibilityScore.getExcerptId() !== 0
+                || !(await compatibilityScore.saveSvg()).startsWith('<svg ')
+                || inspector.inspect(await compatibilityScore.saveMsc()).staves !== 1) {
+                throw new Error('Excerpt selection returned unexpected data');
+            }
+            const partMscx = await compatibilityScore.saveMsc('mscx');
+            const bundle = new DOMParser().parseFromString(new TextDecoder().decode(partMscx), 'application/xml');
+            if (bundle.querySelector('parsererror') || bundle.documentElement.localName !== 'files'
+                || ![...bundle.querySelectorAll('file')].some(file => file.getAttribute('name').endsWith('.mscx')
+                    && file.textContent.includes('<museScore'))) {
+                throw new Error('Uncompressed MSCX container was invalid');
+            }
+            const partReloaded = await WebMscore.load('mscx', partMscx);
+            try {
+                if ((await partReloaded.metadata()).parts.length !== 1) throw new Error('MSCX excerpt roundtrip failed');
+            } finally {
+                partReloaded.destroy();
+            }
+            await compatibilityScore.setExcerptId(-1);
+        } finally {
+            compatibilityScore.destroy();
+        }
+        const midi = inspector.exportMidi(currentFormat);
+        const midiCopy = midi.slice();
+        const midiHeader = new DataView(midi.buffer, midi.byteOffset, midi.byteLength);
+        if (midi.byteLength < 14 || String.fromCharCode(...midi.slice(0, 4)) !== 'MThd'
+            || midiHeader.getUint32(4) !== 6 || midiHeader.getUint16(8) !== 1
+            || midiHeader.getUint16(10) !== 3 || !midiHeader.getUint16(12)) {
+            throw new Error('MIDI export has an invalid header');
+        }
+        const svgText = inspector.renderSvg(currentFormat);
+        const svg = new DOMParser().parseFromString(svgText, 'image/svg+xml');
+        if (svg.querySelector('parsererror') || svg.documentElement.localName !== 'svg'
+            || svg.querySelectorAll('clipPath').length < 1
+            || svg.querySelectorAll('polyline').length < 10
+            || svg.querySelectorAll('text').length < 10
+            || !svg.querySelector('style')?.textContent.includes('data:font/otf;base64,')) {
+            throw new Error('SVG output did not contain the expected drawing content');
+        }
+        const preview = document.importNode(svg.documentElement, true);
+        preview.style.width = '700px';
+        preview.style.height = 'auto';
+        document.getElementById('preview').append(preview);
+        await document.fonts.ready;
+        const title = [...preview.querySelectorAll('text')].find(element => element.textContent === 'Untitled score');
+        if (!title) throw new Error('SVG title is missing');
+        const titleBox = title.getBoundingClientRect();
+        const pageBox = preview.getBoundingClientRect();
+        if (Math.abs(titleBox.left + titleBox.width / 2 - pageBox.left - pageBox.width / 2) > 4) {
+            throw new Error('SVG title does not align with the page center');
+        }
+        async function rasterize(blob, width, height) {
+            const url = URL.createObjectURL(blob);
+            try {
+                const image = new Image();
+                image.src = url;
+                await image.decode();
+                const canvas = document.createElement('canvas');
+                canvas.width = width;
+                canvas.height = height;
+                const context = canvas.getContext('2d');
+                context.fillStyle = 'white';
+                context.fillRect(0, 0, width, height);
+                context.drawImage(image, 0, 0, canvas.width, canvas.height);
+                return context.getImageData(0, 0, canvas.width, canvas.height).data;
+            } finally {
+                URL.revokeObjectURL(url);
+            }
+        }
+        const pngScore = await WebMscore.load('mscz', currentFormat);
+        try {
+            const png = await pngScore.savePng();
+            if (new TextDecoder().decode(png.subarray(1, 4)) !== 'PNG') throw new Error('Invalid PNG output');
+            const pngImage = await createImageBitmap(new Blob([png], { type: 'image/png' }));
+            const canvas = document.createElement('canvas');
+            canvas.width = pngImage.width;
+            canvas.height = pngImage.height;
+            if (canvas.width < 700 || canvas.width > 900 || canvas.height < 1000 || canvas.height > 1200) {
+                throw new Error('Unexpected PNG dimensions');
+            }
+            const context = canvas.getContext('2d');
+            context.drawImage(pngImage, 0, 0);
+            pngImage.close();
+            const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+            if (pixels[3] !== 0 || !pixels.some((value, i) => i % 4 === 3 && value > 0)) {
+                throw new Error('PNG transparency or score content is missing');
+            }
+            const opaque = await pngScore.savePng(0, false, false);
+            const opaqueImage = await createImageBitmap(new Blob([opaque], { type: 'image/png' }));
+            context.clearRect(0, 0, canvas.width, canvas.height);
+            context.drawImage(opaqueImage, 0, 0);
+            opaqueImage.close();
+            const corner = context.getImageData(0, 0, 1, 1).data;
+            if (!corner.every(value => value === 255)) throw new Error('Opaque PNG background is not white');
+            const background = await pngScore.savePng(0, true);
+            const backgroundImage = await createImageBitmap(new Blob([background], { type: 'image/png' }));
+            context.clearRect(0, 0, canvas.width, canvas.height);
+            context.drawImage(backgroundImage, 0, 0);
+            backgroundImage.close();
+            if (context.getImageData(Math.floor(canvas.width / 2), 0, 1, 1).data[3] < 250) {
+                throw new Error('Requested page background was not rendered');
+            }
+            const rendered = await rasterize(new Blob([svgText], { type: 'image/svg+xml' }), canvas.width, canvas.height);
+            const output = await rasterize(new Blob([opaque], { type: 'image/png' }), canvas.width, canvas.height);
+            let differences = 0;
+            for (let i = 0; i < output.length; i++) {
+                if (Math.abs(output[i] - rendered[i]) > 1) differences++;
+            }
+            if (differences > output.length * 0.001) throw new Error('PNG output differs from SVG rendering');
+            let invalidPage = false;
+            try { await pngScore.savePng(1); } catch (error) { invalidPage = /out of range/.test(error.message); }
+            if (!invalidPage) throw new Error('Invalid PNG page was not rejected');
+        } finally {
+            pngScore.destroy();
+        }
+        const svgBlob = node => new Blob([new XMLSerializer().serializeToString(node)], { type: 'image/svg+xml' });
+        const fontless = preview.cloneNode(true);
+        fontless.querySelector('style').textContent = '';
+        const [withFonts, withoutFonts] = await Promise.all([
+            rasterize(svgBlob(preview), 700, 990), rasterize(svgBlob(fontless), 700, 990),
+        ]);
+        let changedPixels = 0;
+        for (let i = 0; i < withFonts.length; i += 4) {
+            if (withFonts[i] !== withoutFonts[i] || withFonts[i + 1] !== withoutFonts[i + 1]
+                || withFonts[i + 2] !== withoutFonts[i + 2] || withFonts[i + 3] !== withoutFonts[i + 3]) changedPixels++;
+        }
+        if (changedPixels < 100) throw new Error('Embedded SVG fonts did not render in an image');
+        async function thumbnailFromMscz(bytes) {
+            const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+            let end = bytes.length - 22;
+            while (end >= Math.max(0, bytes.length - 65557) && data.getUint32(end, true) !== 0x06054b50) end--;
+            if (end < Math.max(0, bytes.length - 65557)) throw new Error('Reference ZIP directory is missing');
+            let offset = data.getUint32(end + 16, true);
+            const count = data.getUint16(end + 10, true);
+            for (let i = 0; i < count; i++) {
+                if (data.getUint32(offset, true) !== 0x02014b50) throw new Error('Invalid reference ZIP directory');
+                const method = data.getUint16(offset + 10, true);
+                const size = data.getUint32(offset + 20, true);
+                const nameLength = data.getUint16(offset + 28, true);
+                const extraLength = data.getUint16(offset + 30, true);
+                const commentLength = data.getUint16(offset + 32, true);
+                const name = new TextDecoder().decode(bytes.subarray(offset + 46, offset + 46 + nameLength));
+                if (name.toLowerCase().endsWith('thumbnails/thumbnail.png')) {
+                    const local = data.getUint32(offset + 42, true);
+                    if (data.getUint32(local, true) !== 0x04034b50) throw new Error('Invalid reference ZIP entry');
+                    const start = local + 30 + data.getUint16(local + 26, true) + data.getUint16(local + 28, true);
+                    const payload = new Blob([bytes.subarray(start, start + size)]);
+                    if (method === 0) return new Blob([payload], { type: 'image/png' });
+                    if (method !== 8) throw new Error('Unsupported reference thumbnail compression');
+                    const stream = payload.stream().pipeThrough(new DecompressionStream('deflate-raw'));
+                    return new Blob([await new Response(stream).arrayBuffer()], { type: 'image/png' });
+                }
+                offset += 46 + nameLength + extraLength + commentLength;
+            }
+            throw new Error('Reference thumbnail is missing');
+        }
+        const [renderedPixels, referencePixels] = await Promise.all([
+            rasterize(svgBlob(preview), 362, 512),
+            rasterize(await thumbnailFromMscz(currentFormat), 362, 512),
+        ]);
+        function nearbyDark(data, x, y) {
+            for (let dy = -2; dy <= 2; dy++) {
+                for (let dx = -2; dx <= 2; dx++) {
+                    const nx = x + dx, ny = y + dy;
+                    if (nx >= 0 && nx < 362 && ny >= 0 && ny < 512 && data[(ny * 362 + nx) * 4] < 160) return true;
+                }
+            }
+            return false;
+        }
+        let renderedDark = 0, referenceDark = 0, renderedMatches = 0, referenceMatches = 0;
+        for (let y = 0; y < 180; y++) {
+            for (let x = 0; x < 362; x++) {
+                const index = (y * 362 + x) * 4;
+                if (renderedPixels[index] < 160) {
+                    renderedDark++;
+                    if (nearbyDark(referencePixels, x, y)) renderedMatches++;
+                }
+                if (referencePixels[index] < 160) {
+                    referenceDark++;
+                    if (nearbyDark(renderedPixels, x, y)) referenceMatches++;
+                }
+            }
+        }
+        if (!renderedDark || !referenceDark || renderedMatches / renderedDark < 0.45
+            || referenceMatches / referenceDark < 0.45) {
+            throw new Error('SVG differs substantially from the score thumbnail');
+        }
+        const imageResponse = await fetch('MuseScore/demos/Reunion.mscz');
+        if (!imageResponse.ok) throw new Error('Failed to fetch image score');
+        let imageRejected = false;
+        try {
+            inspector.exportMusicXml(new Uint8Array(await imageResponse.arrayBuffer()));
+        } catch (error) {
+            imageRejected = /does not support scores containing images/.test(error.message);
+        }
+        if (!imageRejected) throw new Error('Image score export was not rejected');
+        const repeated = inspector.inspect(first);
+        if (repeated.version !== 460 || repeated.staves !== 1 || repeated.measures !== 1 || repeated.pages !== 1) {
+            throw new Error('Repeated load returned unexpected data');
+        }
+        if (!midi.every((byte, index) => byte === midiCopy[index])) {
+            throw new Error('MIDI bytes changed after another engine call');
+        }
+        const worker = await createWorkerScoreInspector();
+        try {
+            const [workerInfo, workerMidi, workerXml, workerSvg, workerImported, importedSvg, importedMidi, workerMxl] = await Promise.all([
+                worker.inspect(currentFormat), worker.exportMidi(currentFormat),
+                worker.exportMusicXml(currentFormat), worker.renderSvg(currentFormat),
+                worker.inspectMusicXml(xmlBytes), worker.renderMusicXmlSvg(xmlBytes),
+                worker.exportMusicXmlMidi(xmlBytes), worker.exportMxl(currentFormat),
+            ]);
+            if (workerInfo.version !== 470 || workerInfo.staves !== 2
+                || workerMidi.length !== midi.length || !workerMidi.every((byte, index) => byte === midi[index])
+                || workerXml !== musicXml || workerSvg !== svgText || workerImported.measures !== 3
+                || !importedSvg.startsWith('<svg ')
+                || new TextDecoder().decode(importedMidi.subarray(0, 4)) !== 'MThd'
+                || currentFormat.byteLength === 0) {
+                throw new Error('Worker returned unexpected results or detached its input');
+            }
+            const uncompressed = await worker.extractMxl(workerMxl);
+            if ((await worker.inspectMusicXml(uncompressed)).measures !== 3) {
+                throw new Error('Worker compressed MusicXML roundtrip failed');
+            }
+            const convertedMscz = await worker.exportMusicXmlMscz(xmlBytes);
+            const convertedInfo = await worker.inspect(convertedMscz);
+            if (convertedInfo.measures !== 3 || convertedInfo.title !== 'Untitled score' || !xmlBytes.length) {
+                throw new Error('Worker MSCZ conversion failed or detached its input');
+            }
+            const guitarMscz = await worker.importGuitarPro(guitarBytes);
+            if ((await worker.inspect(guitarMscz)).measures !== 3 || !guitarBytes.length) {
+                throw new Error('Worker Guitar Pro conversion failed or detached its input');
+            }
+            const generatedMscz = await worker.generateMusicXmlExcerpts(xmlBytes);
+            const generatedMetadata = JSON.parse(await worker.exportMetadata(generatedMscz));
+            if (generatedMetadata.excerpts.length !== 2 || !xmlBytes.length) {
+                throw new Error('Worker excerpt generation failed or detached its input');
+            }
+            const workerPart = await worker.exportExcerpt(generatedMscz, 1);
+            if (JSON.parse(await worker.exportMetadata(workerPart)).parts.length !== 1) {
+                throw new Error('Worker excerpt export failed');
+            }
+            const packedMscx = await worker.packMscx(mscxBytes);
+            if ((await worker.inspect(packedMscx)).pages !== 1 || !mscxBytes.length) {
+                throw new Error('Worker MSCX packing failed or detached its input');
+            }
+            const workerMscx = await worker.exportMscx(currentFormat);
+            if ((await worker.inspect(await worker.packMscx(workerMscx))).measures !== 3) {
+                throw new Error('Worker MSCX container roundtrip failed');
+            }
+            const workerMidiOptions = await worker.exportMidi(currentFormat, false, false);
+            const directMidiOptions = inspector.exportMidi(currentFormat, false, false);
+            if (workerMidiOptions.length !== directMidiOptions.length
+                || !workerMidiOptions.every((value, i) => value === directMidiOptions[i])) {
+                throw new Error('Worker MIDI options differed from direct export');
+            }
+            const workerMetadata = JSON.parse(await worker.exportMetadata(currentFormat));
+            const directMetadata = JSON.parse(inspector.exportMetadata(currentFormat));
+            if (JSON.stringify(workerMetadata) !== JSON.stringify(directMetadata)
+                || workerMetadata.title !== 'Untitled score' || workerMetadata.parts.length !== 2) {
+                throw new Error('Worker score metadata differed from direct export');
+            }
+            if (JSON.parse(await worker.exportMusicXmlMetadata(xmlBytes)).title !== 'Untitled score') {
+                throw new Error('Worker MusicXML metadata was unexpected');
+            }
+            const workerPositions = await worker.exportPositions(currentFormat, true);
+            if (workerPositions !== inspector.exportPositions(currentFormat, true)) {
+                throw new Error('Worker positions differed from direct export');
+            }
+            if (!JSON.parse(await worker.exportMusicXmlPositions(xmlBytes, true)).events.length) {
+                throw new Error('Worker MusicXML positions were empty');
+            }
+            let invalidRejected = false;
+            try {
+                await worker.inspect('not bytes');
+            } catch (error) {
+                invalidRejected = error instanceof TypeError;
+            }
+            if (!invalidRejected) throw new Error('Worker did not propagate input errors');
+            let pageRejected = false;
+            try {
+                await worker.renderSvg(currentFormat, -1);
+            } catch (error) {
+                pageRejected = error instanceof RangeError;
+            }
+            if (!pageRejected) throw new Error('Worker did not propagate page errors');
+            const pending = worker.inspect(first);
+            worker.close();
+            let closedRejected = false;
+            try {
+                await pending;
+            } catch (error) {
+                closedRejected = /worker is closed/.test(error.message);
+            }
+            if (!closedRejected) throw new Error('Worker did not reject pending requests on close');
+            try {
+                await worker.inspect(first);
+                throw new Error('Worker accepted a request after close');
+            } catch (error) {
+                if (!/worker is closed/.test(error.message)) throw error;
+            }
+        } finally {
+            worker.close();
+        }
+        result.textContent = 'PASS: scores, Guitar Pro, metadata, MusicXML, MIDI, SVG, PDF, worker, invalid input, and repeated loading';
+    } catch (error) {
+        result.textContent = `FAIL: ${error.stack || error}`;
+        console.error(error);
+    }
+</script>

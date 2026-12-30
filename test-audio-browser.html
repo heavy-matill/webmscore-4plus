@@ -1,0 +1,198 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Qt-free score audio test</title>
+<pre id="result">Running...</pre>
+<script type="module">
+    import { createScoreInspector } from './build/wasm-no-qt/score-inspector.mjs';
+    import { createScoreAudioRenderer } from './build/wasm-no-qt/score-audio-renderer.mjs';
+    import { createWorkerScoreInspector } from './build/wasm-no-qt/score-worker.mjs';
+    import WebMscore from './build/wasm-no-qt/webmscore.mjs';
+    import WebMscoreWorker from './build/wasm-no-qt/webmscore-worker-client.mjs';
+
+    const result = document.getElementById('result');
+    let worker;
+    try {
+        const fontPath = new URL(location.href).searchParams.get('soundfont');
+        if (!fontPath) throw new Error('Provide a local SoundFont URL using the soundfont query parameter');
+        const [fontResponse, scoreResponse] = await Promise.all([
+            fetch(fontPath),
+            fetch('MuseScore/src/engraving/tests/timesig_data/endOfMeasureMMRChange.mscz'),
+        ]);
+        if (!fontResponse.ok || !scoreResponse.ok) throw new Error('Could not fetch the test SoundFont or score');
+        const font = new Uint8Array(await fontResponse.arrayBuffer());
+        const score = new Uint8Array(await scoreResponse.arrayBuffer());
+        const inspector = await createScoreInspector();
+        const renderer = await createScoreAudioRenderer();
+        const wav = renderer.renderScore(inspector, score, font, { sampleRate: 22050 });
+        const context = new OfflineAudioContext(2, 1, 22050);
+        const decoded = await context.decodeAudioData(wav.buffer.slice(0));
+        let peak = 0;
+        for (const value of decoded.getChannelData(0)) peak = Math.max(peak, Math.abs(value));
+        if (decoded.numberOfChannels !== 2 || decoded.duration < 4 || decoded.duration > 12 || peak < 0.003) {
+            throw new Error('Rendered WAV was silent or had an unexpected duration');
+        }
+        const flac = renderer.renderFlac(inspector.exportMidi(score), font, { sampleRate: 22050 });
+        const decodedFlac = await context.decodeAudioData(flac.buffer.slice(flac.byteOffset, flac.byteOffset + flac.byteLength));
+        if (decodedFlac.numberOfChannels !== 2 || decodedFlac.length !== decoded.length) {
+            throw new Error('FLAC has an unexpected channel count or duration');
+        }
+        for (let channel = 0; channel < 2; channel++) {
+            const original = decoded.getChannelData(channel);
+            const restored = decodedFlac.getChannelData(channel);
+            for (let i = 0; i < original.length; i++) {
+                if (Math.abs(original[i] - restored[i]) > 1e-7) throw new Error('FLAC differs from WAV');
+            }
+        }
+        const midi = inspector.exportMidi(score);
+        for (const [name, data] of [
+            ['MP3', renderer.renderMp3(midi, font, { sampleRate: 22050 })],
+            ['OGG', renderer.renderOgg(midi, font, { sampleRate: 22050 })],
+        ]) {
+            const audio = await context.decodeAudioData(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
+            if (audio.numberOfChannels !== 2 || Math.abs(audio.duration - decoded.duration) > 0.05) {
+                throw new Error(`${name} has an unexpected channel count or duration`);
+            }
+            const expected = decoded.getChannelData(0);
+            const actual = audio.getChannelData(0);
+            let dot = 0, expectedEnergy = 0, actualEnergy = 0;
+            for (let i = 0; i < Math.min(expected.length, actual.length); i++) {
+                dot += expected[i] * actual[i];
+                expectedEnergy += expected[i] ** 2;
+                actualEnergy += actual[i] ** 2;
+            }
+            if (!(dot / Math.sqrt(expectedEnergy * actualEnergy) > 0.75)) {
+                throw new Error(`${name} does not match the synthesized audio`);
+            }
+        }
+        worker = await createWorkerScoreInspector();
+        const workerWav = await worker.exportWav(score, font, { sampleRate: 22050 });
+        if (workerWav.length !== wav.length || !workerWav.every((value, index) => value === wav[index])
+            || !score.length || !font.length) {
+            throw new Error('Worker audio differed or detached an input buffer');
+        }
+        const xml = new TextEncoder().encode(inspector.exportMusicXml(score));
+        const importedWav = await worker.exportMusicXmlWav(xml, font, { sampleRate: 22050 });
+        const decodedImported = await context.decodeAudioData(importedWav.buffer.slice(0));
+        if (decodedImported.duration < 4 || decodedImported.duration > 12) {
+            throw new Error('MusicXML worker audio had an unexpected duration');
+        }
+        const workerNext = await worker.synthAudio(score, font, 1);
+        const workerBlock = await workerNext();
+        if (workerBlock.startTime !== 1 || workerBlock.done || workerBlock.chunk.length !== 4096) {
+            throw new Error('Worker synthesis returned an invalid block');
+        }
+        const xmlNext = await worker.synthMusicXmlAudio(xml, font, 1);
+        let replaced = false;
+        try {
+            await workerNext();
+        } catch (error) {
+            replaced = /replaced/.test(error.message);
+        }
+        if (!replaced) throw new Error('Replaced worker synthesis was not rejected');
+        const cancelledBlock = await xmlNext(true);
+        if (!cancelledBlock.done || cancelledBlock.chunk.length !== 4096 || !(await xmlNext()).done) {
+            throw new Error('Worker synthesis cancellation failed');
+        }
+        let rejected = false;
+        try {
+            await worker.exportWav(score, new Uint8Array([0, 1, 2]));
+        } catch (error) {
+            rejected = /failed to load SoundFont/.test(error.message);
+        }
+        if (!rejected) throw new Error('Invalid SoundFont was not rejected by the worker');
+        const compatibilityScore = await WebMscore.load('mscz', score);
+        try {
+            await compatibilityScore.setSoundFont(font);
+            const compatibilityFlac = await compatibilityScore.saveAudio('flac');
+            if (new TextDecoder().decode(compatibilityFlac.subarray(0, 4)) !== 'fLaC') {
+                throw new Error('WebMscore FLAC export failed');
+            }
+            const compatibilityMp3 = await compatibilityScore.saveAudio('mp3');
+            if (compatibilityMp3[0] !== 0xff || (compatibilityMp3[1] & 0xe0) !== 0xe0) {
+                throw new Error('WebMscore MP3 export failed');
+            }
+            const compatibilityOgg = await compatibilityScore.saveAudio('ogg');
+            if (new TextDecoder().decode(compatibilityOgg.subarray(0, 4)) !== 'OggS') {
+                throw new Error('WebMscore OGG export failed');
+            }
+            const seek = await compatibilityScore.synthAudio(1);
+            const directBlock = await seek(true);
+            if (!workerBlock.chunk.every((value, index) => value === directBlock.chunk[index])) {
+                throw new Error('Worker synthesis differs from direct synthesis');
+            }
+            const next = await compatibilityScore.synthAudio();
+            let streamPeak = 0;
+            for (let i = 0; i < 200; i++) {
+                const block = await next();
+                if (block.done || block.chunk.length !== 4096) throw new Error('Invalid synthesis block');
+                const samples = new DataView(block.chunk.buffer);
+                for (let j = 0; j < block.chunk.length; j += 4) {
+                    streamPeak = Math.max(streamPeak, Math.abs(samples.getFloat32(j, true)));
+                }
+            }
+            if (streamPeak < 0.003) throw new Error('Synthesis stream is silent');
+            const batch = await compatibilityScore.synthAudioBatch(1, 2);
+            const blocks = await batch(true);
+            if (blocks.length !== 2 || !blocks.every(block => block.done) || blocks[0].startTime !== 1) {
+                throw new Error('Unexpected synthesis batch or cancellation');
+            }
+        } finally {
+            compatibilityScore.destroy();
+        }
+        const compatibilityWorker = await WebMscoreWorker.load('mscz', score);
+        try {
+            await compatibilityWorker.setSoundFont(font);
+            const workerAudio = await compatibilityWorker.saveAudio('wav');
+            if (new TextDecoder().decode(workerAudio.subarray(0, 4)) !== 'RIFF') {
+                throw new Error('WebMscore worker WAV export failed');
+            }
+            const next = await compatibilityWorker.synthAudio(1);
+            const block = await next();
+            if (block.startTime !== 1 || block.done || block.chunk.length !== 4096) {
+                throw new Error('WebMscore worker synthesis returned an invalid block');
+            }
+            const batch = await compatibilityWorker.synthAudioBatch(1, 2);
+            const blocks = await batch(true);
+            if (blocks.length !== 2 || !blocks.every(item => item.done)) {
+                throw new Error('WebMscore worker synthesis batch failed');
+            }
+        } finally {
+            await compatibilityWorker.destroy(false);
+        }
+        const drumFontResponse = await fetch('MuseScore/share/sound/FluidR3Mono_GM.sf3');
+        if (!drumFontResponse.ok) throw new Error('Could not fetch the percussion SoundFont');
+        const drumMidi = new Uint8Array([
+            0x4d, 0x54, 0x68, 0x64, 0, 0, 0, 6, 0, 0, 0, 1, 1, 0xe0,
+            0x4d, 0x54, 0x72, 0x6b, 0, 0, 0, 13,
+            0, 0x99, 36, 100, 0x83, 0x60, 0x89, 36, 0, 0, 0xff, 0x2f, 0,
+        ]);
+        const drumWorker = await WebMscoreWorker.load('midi', drumMidi);
+        try {
+            await drumWorker.setSoundFont(new Uint8Array(await drumFontResponse.arrayBuffer()));
+            const drumWav = await drumWorker.saveAudio('wav');
+            const view = new DataView(drumWav.buffer, drumWav.byteOffset, drumWav.byteLength);
+            let peak = 0;
+            for (let offset = 44; offset < drumWav.length; offset += 2) {
+                peak = Math.max(peak, Math.abs(view.getInt16(offset, true)));
+            }
+            if (peak <= 100) throw new Error('Worker percussion audio was silent');
+        } finally {
+            await drumWorker.destroy(false);
+        }
+        const closedNext = await worker.synthAudio(score, font);
+        worker.close();
+        let closedRejected = false;
+        try {
+            await closedNext();
+        } catch (error) {
+            closedRejected = /closed/.test(error.message);
+        }
+        if (!closedRejected) throw new Error('Closed worker accepted a synthesis request');
+        result.textContent = 'PASS: WAV, FLAC, MP3, OGG, audible streaming, worker output, and invalid SoundFont';
+    } catch (error) {
+        result.textContent = `FAIL: ${error.stack || error}`;
+        console.error(error);
+    } finally {
+        if (worker) worker.close();
+    }
+</script>
